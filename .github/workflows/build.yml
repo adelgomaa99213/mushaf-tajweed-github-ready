@@ -1,217 +1,77 @@
-name: Build QuranApp APK
-
-# تشغيل تلقائي عند كل رفع، أو تشغيل يدوي من تبويب Actions مع اختيار تضمين الصوت
+name: Build QuranApp10.1_Professional_Design
 on:
-  push:
-    branches: [ main, master ]
   workflow_dispatch:
-    inputs:
-      with_audio:
-        description: "تضمين الصوت الكامل (6236 ملفاً) — يأخذ وقتاً طويلاً"
-        type: boolean
-        default: true
-
+  push:
+    branches:
+      - main
+      - master
 permissions:
   contents: write
-
 jobs:
   build:
     runs-on: ubuntu-latest
-    timeout-minutes: 240
+steps:
+  - name: Checkout source
+    uses: actions/checkout@v4
+
+  - name: Set up JDK 17
+    uses: actions/setup-java@v4
+    with:
+      distribution: temurin
+      java-version: '17'
+
+  - name: Setup Gradle
+    uses: gradle/actions/setup-gradle@v4
+
+  - name: Grant execute permission
+    run: chmod +x ./gradlew
+
+  - name: Build APK
+    run: ./gradlew --no-daemon --stacktrace assembleRelease
+
+  - name: Decode signing key
+    if: ${{ secrets.KEYSTORE_BASE64 != '' }}
     env:
-      # الرفع التلقائي = نسخة كاملة بالصوت | التشغيل اليدوي = حسب ما تختاره
-      WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
+      KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+    run: |
+      echo "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/release-key.jks"
 
-    steps:
-      - name: 1. سحب كود المشروع
-        uses: actions/checkout@v4
+  - name: Sign APK
+    if: ${{ secrets.KEYSTORE_BASE64 != '' }}
+    env:
+      STORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+      KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+    run: |
+      APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+      if [ -z "$APK" ]; then
+        echo "Release APK not found"
+        exit 1
+      fi
 
-      # يدعم 3 أشكال للرفع: (أ) ملفات المشروع في الجذر، (ب) المشروع داخل مجلد فرعي مثل QuranApp/،
-      # (ج) ملف QuranApp.zip في الجذر. في كل الحالات تُنقل ملفات المشروع إلى الجذر قبل البناء.
-      - name: 2. تجهيز المشروع (فك الضغط / إيجاد مجلد Gradle تلقائيًا)
-        run: |
-          # أي ملف .zip في الجذر (QuranApp.zip أو Quran14.zip ...) يُفك ويُنقل محتواه إلى الجذر
-          for Z in ./*.zip; do
-            [ -f "$Z" ] || continue
-            echo "فك الضغط: $Z"
-            rm -rf _unz && mkdir -p _unz
-            unzip -q "$Z" -d _unz
-            SRC="$(dirname "$(find _unz -maxdepth 3 -name settings.gradle.kts | head -1)")"
-            [ -d "$SRC" ] || SRC=_unz
-            rsync -a "$SRC"/ .
-            rm -rf _unz
-            break
-          done
-          if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
-            FOUND="$(find . -maxdepth 4 \( -name settings.gradle.kts -o -name settings.gradle \) -not -path './.git/*' -not -path './_unz/*' | head -1)"
-            if [ -n "$FOUND" ]; then
-              DIR="$(dirname "$FOUND")"
-              echo "وُجد مشروع Gradle داخل: $DIR — سيتم نقل محتوياته إلى جذر المستودع"
-              rsync -a --exclude='.git' "$DIR"/ .
-            fi
-          fi
-          if [ ! -f settings.gradle.kts ] && [ ! -f settings.gradle ]; then
-            echo "::error::لا يوجد settings.gradle.kts في المستودع. ارفع محتويات مجلد QuranApp (وليس ملفات أخرى) أو ارفع QuranApp.zip في الجذر."
-            echo "محتوى المستودع:"; ls -la; find . -maxdepth 2 -not -path './.git*' | head -50
-            exit 1
-          fi
-          echo "جذر المشروع: $(pwd)"
-          echo "ملفات app/src/main: $(find app/src/main -type f 2>/dev/null | wc -l)"
-          echo "سكربت الصوت: $(find . -name fetch_audio.sh -not -path './.git/*' | head -1)"
+      BUILD_TOOLS=$(ls "$ANDROID_HOME/build-tools" | sort -V | tail -n 1)
+      APKSIGNER="$ANDROID_HOME/build-tools/$BUILD_TOOLS/apksigner"
 
-      - name: 3. إعداد بيئة الجافا (JDK 17)
-        uses: actions/setup-java@v4
-        with:
-          distribution: 'temurin'
-          java-version: '17'
+      "$APKSIGNER" sign \
+        --ks "$RUNNER_TEMP/release-key.jks" \
+        --ks-key-alias "$KEY_ALIAS" \
+        --ks-pass "pass:$STORE_PASSWORD" \
+        --key-pass "pass:$KEY_PASSWORD" \
+        --out app-release-signed.apk \
+        "$APK"
 
-      # الخط العثماني (KFGQPC Hafs): يُرسم به رقم الآية كرمز مدمج داخل النص ويستقيم ضبط الأسطر.
-      # إن وُجد الملف في المشروع يُستعمل كما هو؛ وإلا يُنزَّل هنا. فشل التنزيل لا يوقف البناء.
-      - name: 3أ. تنزيل الخط العثماني (إن لم يكن موجوداً)
-        continue-on-error: true
-        run: |
-          F=app/src/main/assets/fonts/uthmanic_hafs.ttf
-          if [ -f "$F" ] && [ "$(stat -c%s "$F")" -gt 100000 ]; then
-            echo "الخط موجود في المشروع: $(stat -c%s "$F") بايت"; exit 0
-          fi
-          mkdir -p app/src/main/assets/fonts
-          for URL in \
-            "https://cdn.jsdelivr.net/gh/thetruetruth/quran-data-kfgqpc@main/hafs/font/hafs.18.ttf" \
-            "https://static-cdn.tarteel.ai/qul/fonts/UthmanicHafs_V22.ttf"; do
-            echo "محاولة: $URL"
-            if curl -fsSL --retry 3 --max-time 120 -o /tmp/hafs.ttf "$URL" \
-               && [ "$(stat -c%s /tmp/hafs.ttf)" -gt 100000 ] \
-               && od -An -tx1 -N4 /tmp/hafs.ttf | tr -d ' \n' | grep -qE '^(00010000|74727565|4f54544f)$'; then
-              cp /tmp/hafs.ttf "$F"
-              echo "تم تنزيل الخط العثماني: $(stat -c%s "$F") بايت"; exit 0
-            fi
-          done
-          echo "::warning::تعذّر تنزيل الخط العثماني؛ سيعمل التطبيق بخط النظام ورقم الآية المرسوم. ضع uthmanic_hafs.ttf في app/src/main/assets/fonts/ يدوياً."
+  - name: Prepare unsigned APK
+    if: ${{ secrets.KEYSTORE_BASE64 == '' }}
+    run: |
+      APK=$(find app/build/outputs/apk/release -name "*.apk" | head -n 1)
+      cp "$APK" app-release-unsigned.apk
 
-      - name: 4. تثبيت أداة تحويل الصوت (FFmpeg)
-        if: env.WITH_AUDIO == 'true'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y ffmpeg curl
-
-      # الكاش بمفتاح فريد لكل تشغيل + restore-keys: يُسترجع آخر تقدّم محفوظ حتى لو انقطع التشغيل السابق
-      - name: 5. استرجاع آخر تقدّم محفوظ للصوت
-        if: env.WITH_AUDIO == 'true'
-        uses: actions/cache/restore@v4
-        with:
-          path: app/src/main/assets/audio
-          key: audio-husary-opus-18k-v3-${{ github.run_id }}
-          restore-keys: |
-            audio-husary-opus-18k-v3-
-            audio-husary-opus-18k-v2-
-
-      - name: 6. تحميل الصوت وتحويله إلى Opus (يكمل من حيث توقف)
-        if: env.WITH_AUDIO == 'true'
-        continue-on-error: true      # الفشل هنا لا يمنع حفظ ما تم تحميله
-        timeout-minutes: 180
-        run: |
-          SCRIPT="$(find . -name fetch_audio.sh -not -path './.git/*' | head -1)"
-          echo "سكربت الصوت: ${SCRIPT:-غير موجود}"
-          if [ -z "$SCRIPT" ]; then
-            echo "::error::لم أجد fetch_audio.sh — تأكد أن الـ zip يحتوي مجلد tools"
-            exit 1
-          fi
-          if grep -q 'cdn.islamic.network' "$SCRIPT"; then
-            echo "السكربت محدّث ✔ (مصدران للصوت مع بديل تلقائي)"
-          else
-            echo "::warning::السكربت قديم (مصدر واحد) — استخدم أحدث QuranApp.zip"
-          fi
-          set -o pipefail
-          bash "$SCRIPT" 2>&1 | tee /tmp/audio_fetch.log
-
-      - name: 7. حفظ التقدّم في الكاش (يعمل دائماً حتى عند الفشل أو الإلغاء)
-        if: always() && env.WITH_AUDIO == 'true'
-        uses: actions/cache/save@v4
-        with:
-          path: app/src/main/assets/audio
-          key: audio-husary-opus-18k-v3-${{ github.run_id }}
-
-      - name: 8. التأكد من اكتمال الصوت قبل البناء
-        if: env.WITH_AUDIO == 'true'
-        run: |
-          N=$(find app/src/main/assets/audio -name '*.opus' 2>/dev/null | wc -l)
-          echo "ملفات opus: $N من 6236"
-          if [ "$N" -lt 6174 ]; then
-            echo "----- تشخيص -----"
-            echo "ffmpeg: $(command -v ffmpeg || echo 'غير مثبت')"
-            echo "curl:   $(command -v curl || echo 'غير مثبت')"
-            echo "محتوى المجلد (أول 5):"
-            ls app/src/main/assets/audio 2>/dev/null | head -5 || echo "(المجلد غير موجود)"
-            if [ -f /tmp/audio_fetch.log ]; then
-              echo "----- آخر 40 سطراً من سجل الصوت -----"
-              tail -40 /tmp/audio_fetch.log
-            else
-              echo "لا يوجد سجل للصوت — الخطوة 6 لم تعمل إطلاقاً"
-            fi
-            echo "::error::الصوت غير مكتمل ($N). أعد التشغيل ليكمل من الكاش، أو شغّل مع with_audio=false للحصول على نسخة خفيفة."
-            exit 1
-          fi
-
-      # لا يوجد gradlew في المشروع، لذلك نثبّت Gradle 8.7 (المطلوب لـ AGP 8.5.2)
-      # يضمن وجود Android SDK وأدوات البناء 34 مهما كانت صورة الـ runner
-      - name: 9أ. تجهيز Android SDK
-        uses: android-actions/setup-android@v3
-        with:
-          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
-
-      - name: 9ب. إعداد Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
-
-      - name: 10. بناء ملف APK
-        run: |
-          if [ -n "$ANDROID_HOME" ]; then echo "sdk.dir=$ANDROID_HOME" > local.properties; fi
-          echo "ANDROID_HOME=${ANDROID_HOME:-غير محدد}"
-          gradle --version | head -6
-          set +e
-          gradle :app:assembleDebug --stacktrace --no-daemon --console=plain 2>&1 | tee /tmp/gradle.log
-          RC=${PIPESTATUS[0]}
-          set -e
-          if [ "$RC" -ne 0 ]; then
-            echo ""
-            echo "================= سبب الفشل ================="
-            sed -n '/FAILURE:/,$p' /tmp/gradle.log | head -45
-            echo "============================================="
-          fi
-          exit $RC
-
-      - name: 11. التأكد أن الصوت داخل الـ APK
-        if: env.WITH_AUDIO == 'true'
-        run: |
-          APK=app/build/outputs/apk/debug/app-debug.apk
-          N=$(unzip -l "$APK" | grep -c 'assets/audio/.*\.opus' || true)
-          echo "opus داخل APK: $N"
-          if [ "$N" -lt 6174 ]; then
-            echo "::error::الصوت لم يُضمَّن في الـ APK ($N ملفاً)."
-            exit 1
-          fi
-
-      - name: 12. تسمية ملف APK
-        run: |
-          mkdir -p dist
-          NAME="QuranApp-${{ env.WITH_AUDIO == 'true' && 'Full-With-Audio' || 'Light-No-Audio' }}"
-          cp app/build/outputs/apk/debug/app-debug.apk "dist/$NAME.apk"
-          echo "APK_NAME=$NAME" >> $GITHUB_ENV
-          ls -lh dist
-
-      # يُرفع ملف APK مباشرة بدون ضغط (archive: false) فيُحمَّل بصيغة .apk
-      - name: 13. رفع ملف APK (بدون ضغط)
-        uses: actions/upload-artifact@v7
-        with:
-          path: dist/${{ env.APK_NAME }}.apk
-          archive: false
-          if-no-files-found: error
-
-      # نسخة إضافية في صفحة Releases برابط تحميل .apk مباشر
-      - name: 14. نشر APK في صفحة Releases
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: build-${{ github.run_number }}
-          name: QuranApp build ${{ github.run_number }}
-          files: dist/${{ env.APK_NAME }}.apk
+  - name: Upload APK
+    uses: actions/upload-artifact@v4
+    with:
+      name: QuranApp10.1-APK
+      path: |
+        app-release-signed.apk
+        app-release-unsigned.apk
+      if-no-files-found: error
+      retention-days: 14
