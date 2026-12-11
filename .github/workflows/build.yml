@@ -1,59 +1,214 @@
-name: Auto Unzip on Push
+name: Build QuranApp - APK
 
 on:
+  workflow_dispatch:
+    inputs:
+      with_audio:
+        description: "تضمين ملفات الصوت كاملة (يجعل البناء أطول وحجم التطبيق أكبر)"
+        type: boolean
+        required: true
+        default: true
   push:
     branches:
       - main
       - master
-    paths:
-      - '**.zip'
 
 permissions:
   contents: write
 
 jobs:
-  unzip:
+  build:
     runs-on: ubuntu-latest
+    timeout-minutes: 240
+    env:
+      WITH_AUDIO: ${{ github.event_name == 'push' || inputs.with_audio }}
+      GRADLE_OPTS: "-Xmx5g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC -Dfile.encoding=UTF-8"
+
     steps:
-      - name: Checkout repository
+      - name: Checkout project
         uses: actions/checkout@v4
 
-      - name: Extract ZIP files and clean up
+      - name: Unpack ZIP archive if repository contains zipped source
+        run: |
+          ZIP_FILE=$(find . -maxdepth 2 -name "*.zip" | head -n 1)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Found zip archive: $ZIP_FILE — extracting..."
+            unzip -q -o "$ZIP_FILE" -d unpacked_project
+          fi
+
+      - name: Detect project root directory
+        run: |
+          SETTINGS_FILE=$(find . -maxdepth 5 \( -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+          if [ -z "$SETTINGS_FILE" ]; then
+            echo "::error::Could not find settings.gradle or settings.gradle.kts in the repository."
+            ls -la
+            exit 1
+          fi
+          PROJECT_DIR=$(dirname "$SETTINGS_FILE" | sed 's|^\./||')
+          echo "Detected project directory: $PROJECT_DIR"
+          echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools platforms;android-34 build-tools;34.0.0'
+
+      - name: Setup Gradle 8.7
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+          build-root-directory: ${{ env.PROJECT_DIR }}
+
+      - name: Prepare Release signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
         run: |
           set -euo pipefail
-          FOUND=0
-          while IFS= read -r -d '' ZIP_FILE; do
-            FOUND=1
-            echo "Extracting: $ZIP_FILE"
-            unzip -q -o "$ZIP_FILE" -d .
-            rm -f "$ZIP_FILE"
-          done < <(find . -maxdepth 3 -name "*.zip" -not -path "./.git/*" -print0)
-
-          # إذا فُكّ الضغط داخل مجلد واحد رئيسي، انقل محتوياته إلى الجذر
-          TOP_DIRS=$(find . -mindepth 1 -maxdepth 1 -type d ! -name ".git" ! -name ".github")
-          TOP_FILES=$(find . -mindepth 1 -maxdepth 1 -type f ! -name "*.md")
-          if [ "$(echo "$TOP_DIRS" | wc -l)" -eq 1 ] && [ -z "$TOP_FILES" ] && [ -n "$TOP_DIRS" ]; then
-            INNER_DIR=$(echo "$TOP_DIRS" | head -n 1)
-            if [ -f "$INNER_DIR/settings.gradle" ] || [ -f "$INNER_DIR/settings.gradle.kts" ]; then
-              echo "Moving project files from $INNER_DIR to repository root..."
-              shopt -s dotglob
-              mv "$INNER_DIR"/* .
-              rmdir "$INNER_DIR"
-            fi
+          if [ -z "${KEYSTORE_BASE64:-}" ]; then
+            echo "::error::Missing GitHub Secret KEYSTORE_BASE64."
+            exit 1
           fi
+          mkdir -p "$RUNNER_TEMP/quran-signing"
+          printf '%s' "$KEYSTORE_BASE64" | base64 --decode > "$RUNNER_TEMP/quran-signing/release.keystore"
+          test -s "$RUNNER_TEMP/quran-signing/release.keystore"
+          echo "RELEASE_KEYSTORE_PATH=$RUNNER_TEMP/quran-signing/release.keystore" >> "$GITHUB_ENV"
 
-          if [ "$FOUND" -eq 0 ]; then
-            echo "No ZIP files found."
-          fi
-
-      - name: Commit extracted files to repository
+      - name: Validate remaining signing secrets
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
         run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@https://github.com"
-          git add -A
-          if git diff --cached --quiet; then
-            echo "No changes to commit."
-          else
-            git commit -m "Auto-extract uploaded ZIP archive"
-            git push
+          set -euo pipefail
+          test -n "${KEYSTORE_PASSWORD:-}" || { echo "::error::Missing KEYSTORE_PASSWORD"; exit 1; }
+          test -n "${KEY_ALIAS:-}" || { echo "::error::Missing KEY_ALIAS"; exit 1; }
+          test -n "${KEY_PASSWORD:-}" || { echo "::error::Missing KEY_PASSWORD"; exit 1; }
+
+      - name: Download Uthmanic font if missing
+        working-directory: ${{ env.PROJECT_DIR }}
+        continue-on-error: true
+        run: |
+          set -e
+          F="app/src/main/assets/fonts/uthmanic_hafs.ttf"
+          if [ -f "$F" ] && [ "$(stat -c%s "$F")" -gt 100000 ]; then
+            echo "Quran font already exists"
+            exit 0
           fi
+          mkdir -p app/src/main/assets/fonts
+          for URL in \
+            "https://jsdelivr.net" \
+            "https://tarteel.ai"; do
+            if curl -fsSL --retry 3 --max-time 120 -o /tmp/uthmanic_hafs.ttf "$URL" \
+              && [ "$(stat -c%s /tmp/uthmanic_hafs.ttf)" -gt 100000 ]; then
+              cp /tmp/uthmanic_hafs.ttf "$F"
+              echo "Uthmanic font downloaded"
+              exit 0
+            fi
+          done
+          echo "::warning::Could not download the optional font."
+
+      - name: Install FFmpeg for offline audio
+        if: env.WITH_AUDIO == 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg curl
+
+      - name: Restore audio cache
+        if: env.WITH_AUDIO == 'true'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ env.PROJECT_DIR }}/app/src/main/assets/audio
+          key: quran-audio-opus-v1-${{ runner.os }}-${{ github.run_id }}
+          restore-keys: |
+            quran-audio-opus-v1-${{ runner.os }}-
+
+      - name: Download and convert Quran audio
+        if: env.WITH_AUDIO == 'true'
+        working-directory: ${{ env.PROJECT_DIR }}
+        timeout-minutes: 180
+        run: |
+          set -o pipefail
+          if [ -f "tools/fetch_audio.sh" ]; then
+            bash tools/fetch_audio.sh 2>&1 | tee /tmp/audio_fetch.log
+          else
+            echo "::error::tools/fetch_audio.sh not found in $PROJECT_DIR"
+            exit 1
+          fi
+
+      - name: Save audio cache
+        if: always() && env.WITH_AUDIO == 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ env.PROJECT_DIR }}/app/src/main/assets/audio
+          key: quran-audio-opus-v1-${{ runner.os }}-${{ github.run_id }}
+
+      - name: Verify offline audio set
+        if: env.WITH_AUDIO == 'true'
+        working-directory: ${{ env.PROJECT_DIR }}
+        run: |
+          N=$(find app/src/main/assets/audio -type f -name '*.opus' 2>/dev/null | wc -l)
+          echo "Audio files found: $N / 6236"
+          if [ "$N" -lt 6174 ]; then
+            echo "::error::Audio download is incomplete ($N files). Retry the workflow or run with_audio=false for a smaller APK."
+            tail -40 /tmp/audio_fetch.log || true
+            exit 1
+          fi
+
+      - name: Build signed APK
+        working-directory: ${{ env.PROJECT_DIR }}
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          gradle --no-daemon --stacktrace --console=plain \
+            --no-parallel --max-workers=1 \
+            -Dorg.gradle.jvmargs="-Xmx5g -XX:MaxMetaspaceSize=1g -XX:+UseG1GC -Dfile.encoding=UTF-8" \
+            -Pkotlin.compiler.execution.strategy=in-process \
+            -Pkotlin.daemon.jvmargs="-Xmx4g" \
+            clean :app:assembleRelease
+
+          APK=$(find app/build/outputs/apk/release -type f -name '*.apk' | head -n 1)
+          if [ -z "$APK" ] || [ ! -s "$APK" ]; then
+            echo "::error::Signed release APK was not generated."
+            ls -la app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          if [ "$WITH_AUDIO" = "true" ]; then
+            OUT_APK="$GITHUB_WORKSPACE/dist/QuranApp-Full-Audio.apk"
+          else
+            OUT_APK="$GITHUB_WORKSPACE/dist/QuranApp-Lite.apk"
+          fi
+
+          cp "$APK" "$OUT_APK"
+          echo "APK_FILE=$(basename "$OUT_APK")" >> "$GITHUB_ENV"
+          ls -lh "$GITHUB_WORKSPACE/dist/"
+
+      - name: Verify APK signature
+        run: |
+          "$ANDROID_HOME/build-tools/34.0.0/apksigner" verify --verbose "$GITHUB_WORKSPACE/dist/$APK_FILE"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.APK_FILE }}
+          path: dist/*.apk
+          if-no-files-found: error
+
+      - name: Publish direct APK download in Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: quran-build-${{ github.run_number }}
+          name: QuranApp Build ${{ github.run_number }}
+          draft: false
+          prerelease: false
+          files: dist/*.apk
